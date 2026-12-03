@@ -53,10 +53,15 @@ public actor Shortcuts {
             }
         case .connect:
             let addr = await manager.deviceAddress
-            _ = await BluetoothManager.shared.connect(address: addr)
+            if let ok = await BluetoothManager.shared.connect(address: addr), ok {
+                await manager.handleBluetoothConnected()
+            } else {
+                await manager.nudgeReconnectIfNeeded()
+            }
         case .disconnect:
             let addr = await manager.deviceAddress
             _ = await BluetoothManager.shared.disconnect(address: addr)
+            await manager.handleBluetoothDisconnected()
         }
     }
 }

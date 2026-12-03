@@ -10,7 +10,7 @@
 [![Swift](https://img.shields.io/badge/Swift-5.9%2B%20%7C%206.0-orange?style=flat-square&logo=swift)](https://swift.org)
 [![Архитектура](https://img.shields.io/badge/Архитектура-Universal%20(arm64%20%2B%20x86__64)-purple?style=flat-square)](#)
 [![Лицензия](https://img.shields.io/badge/Лицензия-GPL--3.0-blue?style=flat-square)](https://www.gnu.org/licenses/gpl-3.0.html)
-[![Версия](https://img.shields.io/badge/Версия-0.19.0-success?style=flat-square)](https://github.com/devduong/FreebudsMAC/releases)
+[![Версия](https://img.shields.io/badge/Версия-1.0.0-success?style=flat-square)](https://github.com/devduong/FreebudsMAC/releases)
 
 ---
 

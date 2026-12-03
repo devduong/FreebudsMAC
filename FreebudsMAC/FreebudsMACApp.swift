@@ -47,6 +47,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     @Published var batteryText: String? = nil
     private var doubleClickMonitor: Any?
     private var cancellables = Set<AnyCancellable>()
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var btAutoDiscoverTask: Task<Void, Never>?
+    private var xpcRecoveryTask: Task<Void, Never>?
+    private let xpcRecoveryGuard = XPCRecoveryGuard()
     private var didNotify20: Bool = false
     private var didNotify10: Bool = false
 
@@ -59,11 +63,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         UNUserNotificationCenter.current().delegate = self
 
+        manager.onRequireXPCRecovery = { [weak self] reason in
+            self?.scheduleSilentXPCRecovery(reason: reason)
+        }
+
         setupDoubleClickHandler()
         setupConfigObservers()
+        setupSleepWakeAndActivationObservers()
+        setupBluetoothAutoDiscovery()
 
         Task { @MainActor in
+            setupBatteryMonitoring()
             await autoStartDevice()
+            scheduleBootAutoStartRetries()
             try? await rpcServer.start(manager: manager)
             GlobalHotkeyManager.shared.setup(manager: manager)
             requestNotificationPermission()
@@ -73,10 +85,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 SettingsWindowManager.shared.showWindow(manager: manager, config: config)
             }
 
-            setupBatteryMonitoring()
-
-            // Automatically check for updates on public GitHub repository
-            await UpdateChecker.shared.checkForUpdates(isManual: false)
+            // Skip redundant update check on silent XPC recovery relaunches
+            if !isXPCRecoveryLaunch {
+                await UpdateChecker.shared.checkForUpdates(isManual: false)
+            }
         }
     }
 
@@ -86,12 +98,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         SettingsWindowManager.shared.showWindow(manager: manager, config: config)
+        Task { @MainActor in
+            await manager.nudgeReconnectIfNeeded()
+        }
         return true
     }
 
     private var isAutostart: Bool {
         let args = ProcessInfo.processInfo.arguments
         return args.contains("--autostart") || args.contains("--onlogin") || args.contains("-autostart") || args.contains("-onlogin") || args.contains("autostart") || args.contains("onlogin")
+    }
+
+    private var isXPCRecoveryLaunch: Bool {
+        ProcessInfo.processInfo.arguments.contains("--xpc-recovery")
     }
 
     private func setupConfigObservers() {
@@ -103,6 +122,146 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 }
             }
             .store(in: &cancellables)
+    }
+
+    private func setupSleepWakeAndActivationObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let sleepObs = wsCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.manager.handleSystemWillSleep()
+            }
+        }
+        let wakeObs = wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.manager.handleSystemDidWake()
+                await self?.autoStartDeviceIfNeeded()
+            }
+        }
+        let activeObs = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.manager.nudgeReconnectIfNeeded()
+            }
+        }
+        workspaceObservers.append(contentsOf: [sleepObs, wakeObs, activeObs])
+    }
+
+    private func setupBluetoothAutoDiscovery() {
+        let (_, stream) = BluetoothEventMonitor.shared.events()
+        btAutoDiscoverTask = Task { @MainActor [weak self] in
+            for await event in stream {
+                guard let self = self, !Task.isCancelled else { break }
+                switch event {
+                case .deviceConnected(let addr, let name):
+                    guard self.config.autoSetup, self.manager.deviceAddress.isEmpty else { continue }
+                    if !name.isEmpty && DeviceRegistry.isSupported(name) {
+                        self.config.setDeviceData(name: name, address: addr)
+                        try? await self.manager.start(deviceName: name, deviceAddress: addr)
+                    } else {
+                        await self.autoStartDeviceIfNeeded()
+                    }
+                case .bluetoothDaemonReset:
+                    if self.manager.deviceAddress.isEmpty {
+                        self.scheduleSilentXPCRecovery(reason: "bluetoothd_xpc_reset")
+                    }
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    /// Silently relaunches the `.app` bundle after a `bluetoothd` XPC reset or poisoned `IOBluetooth` shim
+    /// so macOS allocates a fresh `IOBluetoothCoreBluetoothCoordinator` / `CBClassicPeer` session.
+    private func scheduleSilentXPCRecovery(reason: String) {
+        let bundlePath = Bundle.main.bundlePath
+        guard bundlePath.hasSuffix(".app"),
+              ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
+            NSLog("[OFB-App] Skipping XPC recovery relaunch (not running from .app bundle or inside tests)")
+            manager.clearXPCRecoveryHold()
+            return
+        }
+
+        xpcRecoveryTask?.cancel()
+        xpcRecoveryTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            let settleSeconds: UInt64 = (reason == "bluetoothd_xpc_reset") ? 2_500_000_000 : 300_000_000
+            try? await Task.sleep(nanoseconds: settleSeconds)
+            guard !Task.isCancelled else { return }
+
+            if self.manager.state == .connected {
+                self.manager.clearXPCRecoveryHold()
+                return
+            }
+
+            guard self.xpcRecoveryGuard.canRelaunch() else {
+                NSLog("[OFB-App] ⚠️ XPC recovery rate limit reached — falling back to normal retry loop")
+                self.manager.clearXPCRecoveryHold()
+                return
+            }
+
+            self.xpcRecoveryGuard.recordRelaunch()
+            let keepWindowVisible = SettingsWindowManager.shared.isWindowVisible
+            NSLog("[OFB-App] 🔄 Performing silent XPC recovery relaunch (reason=%@, keepWindowVisible=%d)", reason, keepWindowVisible ? 1 : 0)
+
+            await self.manager.stop()
+            await self.rpcServer.stop()
+
+            let pid = ProcessInfo.processInfo.processIdentifier
+            let escapedBundlePath = bundlePath.replacingOccurrences(of: "'", with: "'\\''")
+            let argsList = keepWindowVisible ? "--xpc-recovery" : "--autostart --xpc-recovery"
+
+            let script = """
+            (
+                for i in $(seq 1 25); do
+                    if ! kill -0 \(pid) 2>/dev/null; then
+                        break
+                    fi
+                    sleep 0.2
+                done
+                /usr/bin/open -n -a '\(escapedBundlePath)' --args \(argsList)
+            ) >/dev/null 2>&1 &
+            """
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+            proc.arguments = ["-c", script]
+            do {
+                try proc.run()
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                NSApplication.shared.terminate(nil)
+                exit(0)
+            } catch {
+                NSLog("[OFB-App] ❌ Failed to spawn XPC recovery relaunch: %@", error.localizedDescription)
+                self.manager.clearXPCRecoveryHold()
+            }
+        }
+    }
+
+    private func scheduleBootAutoStartRetries() {
+        Task { @MainActor [weak self] in
+            for delaySeconds in [3, 10] {
+                try? await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
+                guard let self = self, !Task.isCancelled else { return }
+                await self.autoStartDeviceIfNeeded()
+            }
+        }
+    }
+
+    private func autoStartDeviceIfNeeded() async {
+        guard manager.deviceAddress.isEmpty else { return }
+        await autoStartDevice()
     }
 
     private func setupDoubleClickHandler() {
@@ -130,7 +289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 if event.kind == OfbEventKind.stateChanged || event.kind == OfbEventKind.deviceChanged ||
                    (event.kind == OfbEventKind.propertyChanged && (event.group == "battery" || event.group == nil)) {
                     await updateBatteryInfo()
-                    if event.kind == OfbEventKind.stateChanged && manager.state == .connected {
+                    if event.kind == OfbEventKind.stateChanged && manager.state == .connected && self.batteryPercentage == nil {
                         await manager.requestBatteryUpdate()
                     }
                 }

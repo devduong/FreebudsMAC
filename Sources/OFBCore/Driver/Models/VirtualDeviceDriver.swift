@@ -29,7 +29,7 @@ public final class VirtualDeviceDriver: HuaweiDriver, @unchecked Sendable {
     }
 
     public override func start() async throws {
-        try await super.start()
+        markStarted(true)
         // Initialize default virtual properties for UI testing
         await putProperty(group: "info", prop: nil, value: [
             "device_name": "HUAWEI FreeBuds Pro 3 (Virtual)",

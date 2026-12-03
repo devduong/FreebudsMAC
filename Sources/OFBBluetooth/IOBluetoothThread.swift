@@ -40,8 +40,18 @@ public final class IOBluetoothThread: @unchecked Sendable {
         }
     }
 
+    /// Returns `true` when the caller is currently executing on `IOBluetoothThread`.
+    public var isOnBluetoothThread: Bool {
+        guard let thread = thread else { return false }
+        return Thread.current === thread
+    }
+
     /// Execute a block on the IOBluetooth thread synchronously (blocking caller).
+    /// Executes inline if already running on `IOBluetoothThread` to prevent deadlocks.
     public func performSync<T>(_ block: @escaping () -> T) -> T {
+        if isOnBluetoothThread {
+            return block()
+        }
         guard let rl = runLoop else {
             fatalError("IOBluetoothThread not ready")
         }
@@ -63,5 +73,17 @@ public final class IOBluetoothThread: @unchecked Sendable {
         guard let rl = runLoop else { return }
         CFRunLoopPerformBlock(rl.getCFRunLoop(), CFRunLoopMode.defaultMode.rawValue, block)
         CFRunLoopWakeUp(rl.getCFRunLoop())
+    }
+
+    /// Execute a block on the IOBluetooth thread and await its return value without blocking cooperative threads.
+    public func performReturning<T>(_ block: @escaping @Sendable () -> T) async -> T {
+        if isOnBluetoothThread {
+            return block()
+        }
+        return await withCheckedContinuation { continuation in
+            performAsync {
+                continuation.resume(returning: block())
+            }
+        }
     }
 }

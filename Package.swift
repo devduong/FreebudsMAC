@@ -46,7 +46,7 @@ let package = Package(
         // MARK: - Tests
         .testTarget(
             name: "OFBCoreTests",
-            dependencies: ["OFBCore"],
+            dependencies: ["OFBCore", "OFBBluetooth"],
             path: "Tests/OFBCoreTests"
         ),
     ]

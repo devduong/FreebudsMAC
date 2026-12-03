@@ -256,26 +256,35 @@ struct MenuBarView: View {
     // MARK: - Data Refresh
 
     private func refreshMenuData() async {
-        if manager.state == .connected {
-            let battery = await manager.getProperty(group: "battery", prop: nil, fallback: nil) as? [String: Any]
-            self.batteryInfo = battery
+        guard manager.state == .connected else {
+            self.batteryInfo = nil
+            self.ancMode = "normal"
+            self.ancLevel = "normal"
+            self.ancLevelOptions = ""
+            self.eqPreset = ""
+            self.eqPresetOptions = []
+            self.dualConnectEnabled = false
+            return
+        }
 
-            if let anc = await manager.getProperty(group: "anc", prop: nil, fallback: nil) as? [String: String] {
-                self.ancMode = anc["mode"] ?? "normal"
-                self.ancLevel = anc["level"] ?? "normal"
-                self.ancLevelOptions = anc["level_options"] ?? ""
-            }
+        let battery = await manager.getProperty(group: "battery", prop: nil, fallback: nil) as? [String: Any]
+        self.batteryInfo = battery
 
-            if let sound = await manager.getProperty(group: "sound", prop: nil, fallback: nil) as? [String: String] {
-                self.eqPreset = sound["equalizer_preset"] ?? ""
-                if let options = sound["equalizer_preset_options"] {
-                    self.eqPresetOptions = options.components(separatedBy: ",")
-                }
-            }
+        if let anc = await manager.getProperty(group: "anc", prop: nil, fallback: nil) as? [String: String] {
+            self.ancMode = anc["mode"] ?? "normal"
+            self.ancLevel = anc["level"] ?? "normal"
+            self.ancLevelOptions = anc["level_options"] ?? ""
+        }
 
-            if let dc = await manager.getProperty(group: "dual_connect", prop: nil, fallback: nil) as? [String: String] {
-                self.dualConnectEnabled = (dc["enabled"] == "true")
+        if let sound = await manager.getProperty(group: "sound", prop: nil, fallback: nil) as? [String: String] {
+            self.eqPreset = sound["equalizer_preset"] ?? ""
+            if let options = sound["equalizer_preset_options"] {
+                self.eqPresetOptions = options.components(separatedBy: ",")
             }
+        }
+
+        if let dc = await manager.getProperty(group: "dual_connect", prop: nil, fallback: nil) as? [String: String] {
+            self.dualConnectEnabled = (dc["enabled"] == "true")
         }
     }
 }

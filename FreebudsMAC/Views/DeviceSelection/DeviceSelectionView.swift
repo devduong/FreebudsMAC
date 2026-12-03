@@ -44,7 +44,10 @@ struct DeviceSelectionView: View {
             await loadDevices()
             await refreshDashboard()
             let (id, stream) = await manager.eventBus.subscribe()
-            for await _ in stream {
+            for await event in stream {
+                if event.kind == OfbEventKind.stateChanged || event.kind == OfbEventKind.deviceChanged {
+                    await loadDevices(showSpinner: false)
+                }
                 await refreshDashboard()
             }
             await manager.eventBus.unsubscribe(id: id)
@@ -76,10 +79,12 @@ struct DeviceSelectionView: View {
                         if manager.state == .connected {
                             let inEarProp = stateInfo["in_ear"]
                             let hasEarbudsActive = (battery["left"] != nil || battery["right"] != nil)
-                            let isWearing = (inEarProp == "true") || (inEarProp == nil && hasEarbudsActive)
-                            Text(isWearing ? "👂 \(L10n.tr("in_ear"))" : L10n.tr("out_of_ear"))
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                            if inEarProp != nil || hasEarbudsActive {
+                                let isWearing = (inEarProp == "true") || (inEarProp == nil && hasEarbudsActive)
+                                Text(isWearing ? "👂 \(L10n.tr("in_ear"))" : L10n.tr("out_of_ear"))
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
                         }
                     }
                 }
@@ -363,8 +368,10 @@ struct DeviceSelectionView: View {
         }
     }
 
-    private func loadDevices() async {
-        isLoading = true
+    private func loadDevices(showSpinner: Bool = true) async {
+        if showSpinner {
+            isLoading = true
+        }
         let list = await BluetoothManager.shared.listPairedDevices()
         // Sort connected and supported devices first
         pairedDevices = list.sorted { a, b in
@@ -374,7 +381,9 @@ struct DeviceSelectionView: View {
             if aSup != bSup { return aSup }
             return a.name < b.name
         }
-        isLoading = false
+        if showSpinner {
+            isLoading = false
+        }
     }
 
     private func setANC(_ mode: String) {
@@ -417,6 +426,18 @@ struct DeviceSelectionView: View {
     }
 
     private func refreshDashboard() async {
+        guard manager.state == .connected else {
+            self.battery = [:]
+            self.stateInfo = [:]
+            self.ancMode = "normal"
+            self.ancLevel = "normal"
+            self.ancLevelOptions = ""
+            if manager.state == .disconnected || manager.state == .stopped {
+                self.info = [:]
+            }
+            return
+        }
+
         if let infoData = await manager.getProperty(group: "info", prop: nil, fallback: nil) as? [String: String] {
             self.info = infoData
         }

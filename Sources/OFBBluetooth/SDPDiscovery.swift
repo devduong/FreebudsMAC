@@ -19,7 +19,7 @@ final class SDPQueryCallbackTarget: NSObject, @unchecked Sendable {
         self.continuation = continuation
         super.init()
         // Prevent deallocation
-        _ = Self.targetsLock.withLock {
+        Self.targetsLock.withLock {
             Self.activeTargets[ObjectIdentifier(self)] = self
         }
     }
@@ -29,32 +29,36 @@ final class SDPQueryCallbackTarget: NSObject, @unchecked Sendable {
     }
 
     func finish(status: IOReturn = kIOReturnSuccess) {
-        lock.withLock {
-            guard let cont = continuation else { return }
+        let cont: CheckedContinuation<Void, Error>? = lock.withLock {
+            guard let c = continuation else { return nil }
             continuation = nil
-            _ = Self.targetsLock.withLock {
-                Self.activeTargets.removeValue(forKey: ObjectIdentifier(self))
-            }
-            if status == kIOReturnSuccess {
-                cont.resume()
-            } else {
-                cont.resume(throwing: NSError(domain: "SDPDiscovery", code: Int(status), userInfo: [
-                    NSLocalizedDescriptionKey: "SDP query failed with status \(status)"
-                ]))
-            }
+            return c
+        }
+        guard let cont = cont else { return }
+        _ = Self.targetsLock.withLock {
+            Self.activeTargets.removeValue(forKey: ObjectIdentifier(self))
+        }
+        if status == kIOReturnSuccess {
+            cont.resume()
+        } else {
+            cont.resume(throwing: NSError(domain: "SDPDiscovery", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "SDP query failed with status \(status)"
+            ]))
         }
     }
 
     func timeout() {
-        lock.withLock {
-            guard let cont = continuation else { return }
+        let cont: CheckedContinuation<Void, Error>? = lock.withLock {
+            guard let c = continuation else { return nil }
             continuation = nil
-            _ = Self.targetsLock.withLock {
-                Self.activeTargets.removeValue(forKey: ObjectIdentifier(self))
-            }
-            // On timeout, resume successfully - we'll try with whatever services are available
-            cont.resume()
+            return c
         }
+        guard let cont = cont else { return }
+        _ = Self.targetsLock.withLock {
+            Self.activeTargets.removeValue(forKey: ObjectIdentifier(self))
+        }
+        // On timeout, resume successfully - we'll try with whatever services are available
+        cont.resume()
     }
 }
 
@@ -74,17 +78,56 @@ public enum SDPDiscovery {
     private static let attrServiceClassIDList: BluetoothSDPServiceAttributeID = 0x0001
     private static let attrProtocolDescriptorList: BluetoothSDPServiceAttributeID = 0x0004
 
+    // Well-known non-SPP RFCOMM profile UUIDs (HSP, HFP, PBAP, MAP, OBEX)
+    private static let excludedProfileUUIDs: Set<UInt16> = [
+        0x1108, // Headset
+        0x1112, // Headset Audio Gateway
+        0x1131, // Headset HS
+        0x111E, // Handsfree
+        0x111F, // Handsfree Audio Gateway
+        0x112E, // Phonebook Access PCE
+        0x112F, // Phonebook Access PSE
+        0x1132, // Message Access Server
+        0x1105, // OBEX Object Push
+        0x1106  // OBEX File Transfer
+    ]
+
     private static let btBaseUUIDTail = Data([0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB])
 
     // MARK: - Async SDP Query
 
+    /// Check whether the device's cached SDP records already include an SPP / non-HFP RFCOMM service.
+    public static func hasSPPService(device: IOBluetoothDevice) -> Bool {
+        guard let services = device.services as? [IOBluetoothSDPServiceRecord], !services.isEmpty else {
+            return false
+        }
+        for svc in services {
+            guard extractRFCOMMChannel(serviceRecord: svc) != nil else { continue }
+            let uuids = extractServiceClassUUIDs(serviceRecord: svc)
+            let name = svc.getServiceName()
+            if !isExcludedService(name: name, uuids: uuids) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Perform an SDP query on the device and wait for completion (with timeout).
     /// Runs on IOBluetoothThread (background thread with RunLoop).
-    public static func performQueryAsync(device: IOBluetoothDevice, timeout: TimeInterval = 4) async {
-        // If services are already cached, skip query
-        if let services = device.services as? [IOBluetoothSDPServiceRecord], !services.isEmpty {
-            NSLog("[OFB-SDP] Services already cached (%d services), skipping SDP query", services.count)
-            return
+    public static func performQueryAsync(
+        device: IOBluetoothDevice,
+        timeout: TimeInterval = 4,
+        forceRefresh: Bool = false
+    ) async {
+        // Only skip SDP query if cached records already include a viable SPP/custom RFCOMM service
+        if !forceRefresh {
+            let alreadyHasSPP = await IOBluetoothThread.shared.performReturning {
+                hasSPPService(device: device)
+            }
+            if alreadyHasSPP {
+                NSLog("[OFB-SDP] Viable SPP/custom RFCOMM service already cached, skipping SDP query")
+                return
+            }
         }
 
         do {
@@ -92,15 +135,15 @@ public enum SDPDiscovery {
                 IOBluetoothThread.shared.performAsync {
                     let target = SDPQueryCallbackTarget(continuation: continuation)
                     let status = device.performSDPQuery(target)
-                    
+
                     if status != kIOReturnSuccess {
                         NSLog("[OFB-SDP] performSDPQuery returned error %d, proceeding with fallback", status)
                         target.finish(status: kIOReturnSuccess)
                         return
                     }
-                    
+
                     NSLog("[OFB-SDP] SDP query started on BT thread, waiting for callback (timeout %.0fs)...", timeout)
-                    
+
                     // Timeout on a different queue to not block the BT thread RunLoop
                     DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
                         target.timeout()
@@ -111,7 +154,9 @@ public enum SDPDiscovery {
             NSLog("[OFB-SDP] SDP query error: %@, proceeding with fallback", error.localizedDescription)
         }
 
-        let serviceCount = (device.services as? [IOBluetoothSDPServiceRecord])?.count ?? 0
+        let serviceCount = await IOBluetoothThread.shared.performReturning {
+            (device.services as? [IOBluetoothSDPServiceRecord])?.count ?? 0
+        }
         NSLog("[OFB-SDP] SDP query complete, found %d services", serviceCount)
     }
 
@@ -263,30 +308,99 @@ public enum SDPDiscovery {
         return first
     }
 
-    public static func findAllRFCOMMChannels(device: IOBluetoothDevice, fallback: Int? = 16) -> [Int] {
-        var channels: [Int] = []
-        if let primary = findSPPChannel(device: device, fallback: fallback) {
-            channels.append(primary)
-        }
-        if let services = device.services as? [IOBluetoothSDPServiceRecord] {
-            for svc in services {
-                if let ch = extractRFCOMMChannel(serviceRecord: svc), !channels.contains(ch) {
-                    channels.append(ch)
+    private static func isSerialNamed(_ name: String?) -> Bool {
+        guard let lower = name?.lowercased() else { return false }
+        return lower.contains("serial") || lower.contains("spp") || lower.contains("huawei")
+    }
+
+    private static func isExcludedService(name: String?, uuids: [UInt16]) -> Bool {
+        if isSerialNamed(name) { return false }
+        guard !uuids.isEmpty else { return false }
+        return uuids.allSatisfy { excludedProfileUUIDs.contains($0) }
+    }
+
+    public static func prioritizeChannels(
+        sdpEntries: [(channel: Int, name: String?, uuids: [UInt16])],
+        fallback: Int? = 16,
+        preferredChannel: Int? = nil
+    ) -> [Int] {
+        var excludedChannels: Set<Int> = []
+        var sppChannels: [Int] = []
+        var namedSerialChannels: [Int] = []
+        var otherCustomChannels: [Int] = []
+
+        for entry in sdpEntries {
+            if isExcludedService(name: entry.name, uuids: entry.uuids) {
+                excludedChannels.insert(entry.channel)
+                continue
+            }
+            if entry.uuids.contains(uuidSpp) {
+                if !sppChannels.contains(entry.channel) {
+                    sppChannels.append(entry.channel)
+                }
+            } else if isSerialNamed(entry.name) {
+                if !namedSerialChannels.contains(entry.channel) {
+                    namedSerialChannels.append(entry.channel)
+                }
+            } else {
+                // Custom 128-bit UUID or non-excluded RFCOMM service
+                if !otherCustomChannels.contains(entry.channel) {
+                    otherCustomChannels.append(entry.channel)
                 }
             }
         }
-        if let fallback = fallback, !channels.contains(fallback) {
-            channels.append(fallback)
+
+        // Remove any channel that also appeared as a viable SPP/custom service from excludedChannels
+        let viableSet = Set(sppChannels + namedSerialChannels + otherCustomChannels)
+        excludedChannels.subtract(viableSet)
+
+        var ordered: [Int] = []
+        func appendIfViable(_ ch: Int) {
+            guard !excludedChannels.contains(ch), !ordered.contains(ch) else { return }
+            ordered.append(ch)
         }
-        // Multi-channel fallback: Always include common candidate channels (16, 18, 2, 24, 1, 4)
-        // to handle driver channel 16 blocking (error -536870212).
-        let standardCandidates = [16, 18, 2, 24, 1, 4]
+
+        if let preferred = preferredChannel {
+            appendIfViable(preferred)
+        }
+        for ch in sppChannels { appendIfViable(ch) }
+        for ch in namedSerialChannels { appendIfViable(ch) }
+        for ch in otherCustomChannels { appendIfViable(ch) }
+        if let fb = fallback {
+            appendIfViable(fb)
+        }
+
+        let standardCandidates = [16, 18, 1, 24, 2, 4]
         for ch in standardCandidates {
-            if !channels.contains(ch) {
-                channels.append(ch)
+            appendIfViable(ch)
+        }
+
+        if ordered.isEmpty {
+            let emergency = ([preferredChannel, fallback].compactMap { $0 }) + standardCandidates
+            for ch in emergency where !ordered.contains(ch) {
+                ordered.append(ch)
             }
         }
-        return channels
+        return ordered
+    }
+
+    public static func findAllRFCOMMChannels(
+        device: IOBluetoothDevice,
+        fallback: Int? = 16,
+        preferredChannel: Int? = nil
+    ) -> [Int] {
+        var entries: [(channel: Int, name: String?, uuids: [UInt16])] = []
+        if let services = device.services as? [IOBluetoothSDPServiceRecord] {
+            for svc in services {
+                if let ch = extractRFCOMMChannel(serviceRecord: svc) {
+                    let name = svc.getServiceName()
+                    let uuids = extractServiceClassUUIDs(serviceRecord: svc)
+                    entries.append((channel: ch, name: name, uuids: uuids))
+                    NSLog("[OFB-SDP]   RFCOMM candidate: ch=%d name=%@ uuids=%@", ch, name ?? "(nil)", uuids.map { String(format: "0x%04X", $0) }.joined(separator: ","))
+                }
+            }
+        }
+        return prioritizeChannels(sdpEntries: entries, fallback: fallback, preferredChannel: preferredChannel)
     }
 }
 

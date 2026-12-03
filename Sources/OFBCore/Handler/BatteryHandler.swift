@@ -35,11 +35,18 @@ public final class BatteryHandler: HuaweiHandler, @unchecked Sendable {
         // Send CMD_BATTERY_READ (0x01 0x08) for params [1, 2, 3]
         let readReq = HuaweiPacket.readRequest(cmd: Data([0x01, 0x08]), parameterTypes: [1, 2, 3])
         do {
-            if let resp = try await driver?.sendPackage(readReq, timeout: 2.0) {
+            if let resp = try await driver?.sendPackage(readReq, timeout: 2.5) {
+                driver?.recordProbeSuccess()
                 await onPackage(resp)
+            } else {
+                NSLog("[OFB-Battery] CMD_BATTERY_READ timed out")
+                driver?.recordProbeFailure()
             }
+        } catch is CancellationError {
+            // Task cancelled during teardown; not a probe failure
         } catch {
             NSLog("[OFB-Battery] CMD_BATTERY_READ failed: %@", error.localizedDescription)
+            driver?.recordProbeFailure()
         }
     }
 

@@ -18,7 +18,9 @@ public protocol OfbDriver: AnyObject, Sendable {
     var deviceAddress: String { get }
     var started: Bool { get }
     var eventBus: EventBus { get }
+    var onTransportDisconnected: (@Sendable () -> Void)? { get set }
 
+    func attachEventBus(_ bus: EventBus)
     func isDeviceOnline() async -> Bool
     func start() async throws
     func stop() async
@@ -35,7 +37,17 @@ public protocol OfbDriver: AnyObject, Sendable {
 open class BaseDriver: OfbDriver, @unchecked Sendable {
     public let deviceAddress: String
     public private(set) var started: Bool = false
-    public let eventBus = EventBus()
+
+    private var _eventBus = EventBus()
+    public var eventBus: EventBus {
+        lock.withLock { _eventBus }
+    }
+
+    private var _onTransportDisconnected: (@Sendable () -> Void)?
+    public var onTransportDisconnected: (@Sendable () -> Void)? {
+        get { lock.withLock { _onTransportDisconnected } }
+        set { lock.withLock { _onTransportDisconnected = newValue } }
+    }
 
     private var store: [String: [String: Any]] = [:]
     private var setPropHandlers: [String: DriverHandler] = [:]
@@ -43,6 +55,18 @@ open class BaseDriver: OfbDriver, @unchecked Sendable {
 
     public init(address: String) {
         self.deviceAddress = address
+    }
+
+    public func attachEventBus(_ bus: EventBus) {
+        lock.withLock {
+            _eventBus = bus
+        }
+    }
+
+    public func markStarted(_ value: Bool) {
+        lock.withLock {
+            started = value
+        }
     }
 
     open func isDeviceOnline() async -> Bool {
@@ -60,8 +84,9 @@ open class BaseDriver: OfbDriver, @unchecked Sendable {
     open func stop() async {
         lock.withLock {
             setPropHandlers.removeAll()
+            store.removeAll()
+            started = false
         }
-        started = false
     }
 
     open func healthy() -> Bool {
@@ -118,7 +143,7 @@ open class BaseDriver: OfbDriver, @unchecked Sendable {
     }
 
     open func putProperty(group: String?, prop: String?, value: Any?, extendGroup: Bool = false) async {
-        lock.withLock {
+        let bus = lock.withLock { () -> EventBus in
             if group == nil {
                 if let dictVal = value as? [String: [String: Any]] {
                     store = dictVal
@@ -147,9 +172,10 @@ open class BaseDriver: OfbDriver, @unchecked Sendable {
                     }
                 }
             }
+            return _eventBus
         }
 
-        await eventBus.send(OfbEvent(
+        await bus.send(OfbEvent(
             kind: OfbEventKind.propertyChanged,
             group: group,
             prop: prop,

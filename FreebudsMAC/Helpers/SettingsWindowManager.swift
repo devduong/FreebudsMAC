@@ -10,6 +10,10 @@ public final class SettingsWindowManager: NSObject, NSWindowDelegate {
 
     private var window: NSWindow?
 
+    public var isWindowVisible: Bool {
+        window?.isVisible ?? false
+    }
+
     private override init() {
         super.init()
     }
